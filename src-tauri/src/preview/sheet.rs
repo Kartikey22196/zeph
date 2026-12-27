@@ -216,10 +216,57 @@ fn read_styles(xml: &[u8], palette: &Palette, locale: &Locale) -> Vec<CellStyle>
 
 // -------------------------------------------------------------------- sheets
 
-fn joined_text(n: &Node) -> String {
-    let mut parts = Vec::new();
-    n.all("t", "rPh", &mut parts);
-    parts.iter().map(|t| t.text.as_str()).collect()
+/// The text of a cell, and what its parts say about the lines through and under it. A part
+/// can have a font of its own, which then counts instead of the cell's.
+#[derive(Debug, Clone, Default)]
+struct CellText {
+    text: String,
+    own_fonts: Vec<(bool, bool)>,
+    uses_cell_font: bool,
+}
+
+impl CellText {
+    fn read(n: &Node) -> Self {
+        let mut out = Self::default();
+        for part in n.kids.iter().filter(|k| matches!(&*k.name, "t" | "r")) {
+            let text = if &*part.name == "t" {
+                Some(part)
+            } else {
+                part.kid("t")
+            };
+            let Some(text) = text.filter(|t| !t.text.is_empty()) else {
+                continue;
+            };
+            out.text.push_str(&text.text);
+            match part.kid("rPr") {
+                Some(font) => out.own_fonts.push((
+                    font.on("u").unwrap_or(false),
+                    font.on("strike").unwrap_or(false),
+                )),
+                None => out.uses_cell_font = true,
+            }
+        }
+        out
+    }
+
+    /// A line is drawn on the whole cell, so every part has to have it.
+    fn write_to(&self, cell: &mut SheetCell) {
+        cell.text.clone_from(&self.text);
+        if !self.own_fonts.is_empty() {
+            let only_own = !self.uses_cell_font;
+            cell.underline = (only_own || cell.underline) && self.own_fonts.iter().all(|f| f.0);
+            cell.strike = (only_own || cell.strike) && self.own_fonts.iter().all(|f| f.1);
+        }
+    }
+}
+
+fn read_strings(xml: &[u8]) -> Vec<CellText> {
+    let root = Node::parse(xml).unwrap_or_default();
+    let list = root.kids.last().map(|sst| &sst.kids[..]);
+    list.unwrap_or_default()
+        .iter()
+        .map(CellText::read)
+        .collect()
 }
 
 fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -244,7 +291,7 @@ fn first_rows(xml: &[u8]) -> (Cow<'_, [u8]>, bool) {
 }
 
 struct Book {
-    strings: Vec<String>,
+    strings: Vec<CellText>,
     styles: Vec<CellStyle>,
     locale: Locale,
     from_1904: bool,
@@ -267,19 +314,20 @@ impl Book {
         }
         let raw = n.kid("v").map(|v| v.text.as_str());
         let Some(raw) = raw.filter(|v| !v.is_empty()) else {
-            out.text = match (n.kid("is"), n.kid("f")) {
-                (Some(text), _) => joined_text(text),
+            match (n.kid("is"), n.kid("f")) {
+                (Some(text), _) => CellText::read(text).write_to(&mut out),
                 // Never calculated by a spreadsheet program, so show what it is.
-                (None, Some(f)) if !f.text.is_empty() => format!("={}", f.text),
-                _ => String::new(),
-            };
+                (None, Some(f)) if !f.text.is_empty() => out.text = format!("={}", f.text),
+                _ => {}
+            }
             return out;
         };
         match n.attr("t").unwrap_or("n") {
             "s" => {
                 let i = raw.parse::<usize>().ok();
-                let text = i.and_then(|i| self.strings.get(i));
-                out.text = text.cloned().unwrap_or_default();
+                if let Some(text) = i.and_then(|i| self.strings.get(i)) {
+                    text.write_to(&mut out);
+                }
             }
             "b" => {
                 out.text = if raw == "1" { "TRUE" } else { "FALSE" }.into();
@@ -491,9 +539,7 @@ pub fn parse_xlsx(path: &Path) -> Result<Vec<SheetData>, String> {
         .unwrap_or_default();
     let locale = Locale::system();
     let strings = part("sharedStrings", "xl/sharedStrings.xml")
-        .and_then(|b| Node::parse(&b).ok())
-        .and_then(|mut n| n.kids.pop())
-        .map(|sst| sst.kids.iter().map(joined_text).collect())
+        .map(|b| read_strings(&b))
         .unwrap_or_default();
     let props = workbook.kid("workbookPr");
     let book = Book {
@@ -688,6 +734,70 @@ mod tests {
         let cells = &sheets[0].rows[0].cells;
         assert!(!cells[0].underline && !cells[0].strike);
         assert!(cells[1].underline && cells[1].strike);
+    }
+
+    #[test]
+    fn a_line_is_drawn_only_when_every_part_of_a_text_has_it() {
+        // In the test book, style 3 is underlined and struck through.
+        let lines = |style: &str, text: &str| {
+            let xml = format!(
+                r#"<worksheet><sheetData><row r="1"><c r="A1" s="{style}" t="inlineStr"><is>{text}</is></c></row></sheetData></worksheet>"#
+            );
+            let cell = &book(&xml)[0].rows[0].cells[0];
+            (cell.underline, cell.strike)
+        };
+        let both = "<r><rPr><strike/><u/></rPr><t>Rp100</t></r>";
+        let struck = "<r><rPr><strike/></rPr><t>Rp100</t></r>";
+        let plain = "<r><rPr><b/></rPr><t> Rp80</t></r>";
+        // A part without a font of its own has the one of the cell.
+        let bare = "<r><t> Rp80</t></r>";
+        let off = r#"<r><rPr><strike val="0"/><u val="none"/></rPr><t>x</t></r>"#;
+        for (style, parts, expected) in [
+            ("3", vec!["<t>Rp100</t>"], (true, true)),
+            ("3", vec![bare], (true, true)),
+            ("3", vec![both, bare], (true, true)),
+            ("3", vec![both, both], (true, true)),
+            ("3", vec![both, plain], (false, false)),
+            ("3", vec![plain, bare], (false, false)),
+            ("3", vec![both, off], (false, false)),
+            ("3", vec![both, struck], (false, true)),
+            // A part without text has nothing to draw a line through.
+            (
+                "3",
+                vec![both, "<r><rPr><b/></rPr><t></t></r>"],
+                (true, true),
+            ),
+            ("3", vec![both, "<rPh><t>x</t></rPh>"], (true, true)),
+            ("0", vec![struck, struck], (false, true)),
+            ("0", vec![struck, bare], (false, false)),
+        ] {
+            assert_eq!(lines(style, &parts.concat()), expected, "{style} {parts:?}");
+        }
+    }
+
+    #[test]
+    fn a_shared_text_keeps_the_lines_of_its_parts() {
+        let sst = br#"<sst><si><r><rPr><strike/></rPr><t>Rp100</t></r><r><rPr/><t> Rp80</t></r></si><si><t>Rp100</t></si></sst>"#;
+        let book = Book {
+            strings: read_strings(sst),
+            styles: vec![CellStyle {
+                font: Font {
+                    strike: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            locale: Locale::system(),
+            from_1904: false,
+        };
+        let xml = br#"<worksheet><sheetData><row r="1"><c r="A1" s="0" t="s"><v>0</v></c><c r="B1" s="0" t="s"><v>1</v></c></row></sheetData></worksheet>"#;
+        let sheet = book.sheet("Harga".into(), xml).unwrap();
+        let cells: Vec<(&str, bool)> = sheet.rows[0]
+            .cells
+            .iter()
+            .map(|c| (c.text.as_str(), c.strike))
+            .collect();
+        assert_eq!(cells, [("Rp100 Rp80", false), ("Rp100", true)]);
     }
 
     #[test]
