@@ -223,6 +223,62 @@ check("HTML entities in Markdown addresses are decoded before the address is che
   }
 });
 
+check("Markdown links find their address by name", () => {
+  const links = (node) => (node.children || []).flatMap((c) => (c.tagName === "A" ? [c] : links(c)));
+  const one = "\n\n[1]: https://example.com/one";
+  const docs = "\n\n[docs]: https://example.com/docs";
+  for (const [md, want, ...hrefs] of [
+    ["See [the docs][1], [Docs][] or [docs]." + one + '\n[docs]: https://example.com/docs "Title"', "P(See A(the docs), A(Docs) or A(docs).)", "one", "docs", "docs"],
+    // The name ignores case and the kind of blank.
+    ["[a][My  NAME]\n\n[my name]: https://example.com/a", "P(A(a))", "a"],
+    ["[my\nname]\n\n[ My Name ]: https://example.com/a", "P(A(my name))", "a"],
+    ["[a **b**][1]" + one, "P(A(a STRONG(b)))", "one"],
+    ["**[docs]**" + docs, "P(STRONG(A(docs)))", "docs"],
+    ["[see [1]][docs]" + docs, "P(A(see [1]))", "docs"],
+    ["[a\\]b][1]" + one, "P(A(a]b))", "one"],
+    // The first address of a name counts.
+    ["[1]" + one + "\n[1]: https://example.com/two", "P(A(1))", "one"],
+    // Definitions first, next to other text, and in every kind of block.
+    ["[1]: https://example.com/one\n[a][1]", "P(A(a))", "one"],
+    ["- [a][1]\n- b" + one, "UL(LI(A(a))LI(b))", "one"],
+    ["> [a][1]" + one, "BLOCKQUOTE(P(A(a)))", "one"],
+    ["# [a][1]" + one, "H1(A(a))", "one"],
+    ["[a][1]\n\n> [1]: https://example.com/one\n> b", "P(A(a))BLOCKQUOTE(P(b))", "one"],
+    ["[a][1]\n\n- b\n\n  [1]: https://example.com/one", "P(A(a))UL(LI(b))", "one"],
+    // The address and the title can have lines of their own.
+    ["[a][1]\n\n[1]:\n  <https://example.com/one>\n  'A title'\nb", "P(A(a))P(b)", "one"],
+    ["[a][1]" + one + '\n"b" c', 'P(A(a))P("b" c)', "one"],
+    ["[a][1]" + one + "\n---\nb", "P(A(a))HR()P(b)", "one"],
+    ["[a][1]\n\n[1]: https://example.com/?a=1&amp;b=2 (Title)", "P(A(a))", "?a=1&b=2"],
+    // Pictures are links to their address, as other pictures are.
+    ["![Logo][1] ![docs]" + one + "\n[docs]: https://example.com/docs", "P(A(Logo) A(docs))", "one", "docs"],
+    ["[![Logo][1]][docs]" + one + "\n[docs]: https://example.com/docs", "P(A(Logo))", "docs"],
+    ["![][1] [![][1]][docs]" + one + "\n[docs]: https://example.com/docs", "P(A(https://example.com/one) A(https://example.com/one))", "one", "docs"],
+    // Names without an address stay as they are written.
+    ["[none][x] [none][] [none] ![none]" + one, "P([none][x] [none][] [none] ![none])"],
+    ["[docs][x] and [x][docs]" + docs, "P([docs][x] and A(x))", "docs"],
+    ["[**b**] [x](y) [docs](https://example.com/z)" + docs, "P([STRONG(b)] [x](y) A(docs))", "z"],
+    ["\\[docs] `[docs]` a[^1]" + docs, "P([docs] CODE([docs]) a[^1])"],
+    // Not definitions: footnotes, code, the middle of a paragraph, more text behind the title.
+    ["a[^1]\n\n[^1]: https://example.com/one", "P(a[^1])P([^1]: A(https://example.com/one))", "one"],
+    ["[1]\n\n```\n[1]: https://example.com/one\n```", "P([1])PRE(CODE([1]: https://example.com/one))"],
+    ["[1]\n\n    [1]: https://example.com/one", "P([1])PRE(CODE([1]: https://example.com/one))"],
+    ["a\n[1]: https://example.com/one", "P(a [1]: A(https://example.com/one))", "one"],
+    ['[1]: https://example.com/one "b" c', 'P([1]: A(https://example.com/one) "b" c)', "one"],
+    ["[1]:\n\nhttps://example.com/one", "P([1]:)P(A(https://example.com/one))", "one"],
+    ["[1]:\n- a", "P([1]:)UL(LI(a))"],
+    // An address that is not opened is shown, with the text that names it.
+    ["[a][1] [b][2]\n\n[1]: javascript:alert(1)\n[2]: ./b.md", "P([a][1] [b][2])P([1]: javascript:alert(1) [2]: ./b.md)"],
+    ["[a][1] [b][2] [c][3]\n\n[1]: https://example.com/one\n[2]: ./b.md\n[3]: https://example.com/c", "P(A(a) [b][2] A(c))P([2]: ./b.md)", "one", "c"],
+    ["[docs](./b.md)" + docs, "P([docs](./b.md))"],
+    ["[a][1]\n\n[1]: &#106;avascript:alert(1)", "P([a][1])P([1]: javascript:alert(1))"],
+  ]) {
+    const frag = Text.parseMarkdownToNodes(md, fakeDoc);
+    assert.equal(frag.children.map(shape).join(""), want, md);
+    assert.deepEqual(links(frag).map((a) => a.href.replace(/^https:\/\/example\.com\//, "")), hrefs, md);
+  }
+});
+
 check("HTML comments are hidden, except in code", () => {
   for (const [md, want] of [
     ["a <!-- x --> b", "P(a  b)"],
@@ -271,6 +327,7 @@ check("odd Markdown ends and loses no text", () => {
   Text.parseMarkdownToNodes("&".repeat(20000) + "&amp;".repeat(20000) + "\n\nhttps://example.com/" + "&gt;".repeat(20000), fakeDoc);
   Text.parseMarkdownToNodes("-->" + "<!-- ".repeat(20000) + "\n\n" + "<!-- x\n\n".repeat(20000), fakeDoc);
   Text.parseMarkdownToNodes("a <!-- x --> ".repeat(20000) + "\n\n" + "<!-- x -->\n".repeat(20000), fakeDoc);
+  Text.parseMarkdownToNodes("[1] ".repeat(20000) + "[1][".repeat(4000) + "\n\n" + "[1]: https://example.com/\n".repeat(20000) + "[2]:" + " ".repeat(20000) + "x", fakeDoc);
   assert.ok(Date.now() - started < 3000, "slow: " + (Date.now() - started) + " ms");
 });
 
