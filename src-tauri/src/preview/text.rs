@@ -105,6 +105,8 @@ struct State {
     /// Inside a group whose text is not part of the page.
     skip: bool,
     hidden: bool,
+    /// Whether `\caps` and `\scaps` are on.
+    caps: [bool; 2],
     /// Characters after `\u` that stand in for readers without Unicode.
     fallback: usize,
 }
@@ -360,6 +362,15 @@ pub fn parse_rtf(bytes: &[u8]) -> Result<DocxDocument, String> {
                     "ul" => s.run.underline = on,
                     "ulnone" => s.run.underline = false,
                     "strike" => s.run.strike = on,
+                    "caps" | "scaps" => {
+                        // Each has its own switch, and all caps win over small ones.
+                        s.caps[usize::from(word == "scaps")] = on;
+                        s.run.caps = match s.caps {
+                            [true, _] => Some("all"),
+                            [_, true] => Some("small"),
+                            _ => None,
+                        };
+                    }
                     "super" => s.run.vert = Some("super"),
                     "sub" => s.run.vert = Some("sub"),
                     "nosupersub" => s.run.vert = None,
@@ -397,6 +408,7 @@ pub fn parse_rtf(bytes: &[u8]) -> Result<DocxDocument, String> {
                         };
                         s.font = None;
                         s.hidden = false;
+                        s.caps = [false; 2];
                     }
                     "pard" => {
                         s.align = None;
@@ -619,6 +631,53 @@ mod tests {
     fn rtf_unicode_emoji_without_a_fallback_stays_whole() {
         assert_eq!(rtf_text(br"{\rtf1 A\u-10179\u-8704?B}"), "A😀B");
         assert_eq!(rtf_text(br"{\rtf1 A\u-10179\u-8704}"), "A😀");
+    }
+
+    /// The text and capitals of each run, without the line ends.
+    fn rtf_caps(bytes: &[u8]) -> Vec<(String, Option<&'static str>)> {
+        let doc = parse_rtf(bytes).unwrap();
+        let mut runs = Vec::new();
+        for block in &doc.blocks {
+            if let DocBlock::Paragraph(p) = block {
+                runs.extend(p.runs.iter().map(|r| (r.text.clone(), r.caps)));
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn rtf_all_caps_and_small_caps_are_marked() {
+        let run = |text: &str, caps| (text.to_string(), caps);
+        assert_eq!(
+            rtf_caps(br"{\rtf1 {\caps all caps}{\scaps small caps} none}"),
+            [
+                run("all caps", Some("all")),
+                run("small caps", Some("small")),
+                run(" none", None),
+            ],
+            "the letters stay as written, and the group ends it"
+        );
+        assert_eq!(
+            rtf_caps(br"{\rtf1 \caps on \caps0 off \scaps on \scaps0 off \caps1 on\plain  off}"),
+            [
+                run("on ", Some("all")),
+                run("off ", None),
+                run("on ", Some("small")),
+                run("off ", None),
+                run("on", Some("all")),
+                run(" off", None),
+            ]
+        );
+        assert_eq!(
+            rtf_caps(br"{\rtf1 \scaps\caps both \caps0 small \caps\scaps0 all\plain\scaps0  none}"),
+            [
+                run("both ", Some("all")),
+                run("small ", Some("small")),
+                run("all", Some("all")),
+                run(" none", None),
+            ],
+            "each kind has its own switch"
+        );
     }
 
     #[test]
